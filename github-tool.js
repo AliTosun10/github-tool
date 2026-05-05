@@ -178,6 +178,19 @@ async function getBranches(config, cwd, pattern = null) {
   }
 
   const worktreeBranches = new Set(await getWorktreeBranches(cwd));
+
+  const remoteOutput = await git(['branch', '-r'], { allowFail: true }, cwd);
+  const remoteSet = new Set();
+  if (remoteOutput) {
+    for (const line of remoteOutput.split('\n')) {
+      const name = line.replace(/^[*\s]+/, '').trim();
+      if (name) {
+        const localName = name.replace(/^origin\//, '');
+        if (localName && localName !== 'HEAD') remoteSet.add(localName);
+      }
+    }
+  }
+
   let branchNames = output.split('\n').map(s => s.trim()).filter(Boolean);
 
   if (pattern) {
@@ -201,6 +214,7 @@ async function getBranches(config, cwd, pattern = null) {
       lastCommitDate: timestamp,
       stale: timestamp ? isStale(timestamp, config) : false,
       prInfo,
+      remoteExists: remoteSet.size > 0 ? remoteSet.has(name) : true,
     });
   }
 
@@ -317,6 +331,7 @@ function tagsStr(b) {
   else tags.push('unmerged');
   if (b.stale) tags.push('stale');
   if (b.prInfo) tags.push(`PR #${b.prInfo.number}`);
+  if (!b.remoteExists) tags.push('no-remote');
   return tags.length ? tags.join(', ') : '';
 }
 
@@ -329,6 +344,7 @@ function coloredDescription(b) {
   else parts.push(chalk.red('⚠ unmerged'));
   if (b.stale) parts.push(chalk.yellow('⏳ stale'));
   if (b.prInfo) parts.push(chalk.cyan(`🔵 PR #${b.prInfo.number}`));
+  if (!b.remoteExists) parts.push(chalk.yellow('📴 no remote'));
   return parts.length ? parts.join('  ') : '';
 }
 
@@ -439,12 +455,12 @@ async function deleteBranches(branches, cwd, force, dryRun, config) {
       results.push({ branch: b.name, status: 'skipped', reason: 'checked out in worktree' });
       continue;
     }
-    if (!b.merged && !force) {
+    if (!b.merged && !force && b.remoteExists) {
       results.push({ branch: b.name, status: 'skipped', reason: 'not merged (use --force)' });
       continue;
     }
 
-    const flag = force ? '-D' : '-d';
+    const flag = (force || !b.merged) ? '-D' : '-d';
     if (dryRun) {
       console.log(chalk.gray(`[dry-run] git branch ${flag} ${b.name}`));
       results.push({ branch: b.name, status: 'would-delete', dryRun: true });
@@ -556,7 +572,7 @@ async function flowCleanBranches(cwd, config, dryRun, compact) {
   }
 
   const selectedBranches = filtered.filter(b => selected.includes(b.name));
-  const unmergedSelected = selectedBranches.filter(b => !b.merged);
+  const unmergedSelected = selectedBranches.filter(b => !b.merged && b.remoteExists);
 
   if (unmergedSelected.length && config.confirmForceDelete) {
     const warnLines = unmergedSelected.map(b => `  ${chalk.red('✗')} ${b.name}`).join('\n');
@@ -736,20 +752,35 @@ async function flowSearchDelete(cwd, config, dryRun, compact) {
   console.log(`  ${coloredDescription(branch)}`);
 
   if (!branch.merged) {
-    console.log('\n' + boxen(
-      chalk.red.bold('⚠ DANGER') + `\n\n  "${branch.name}" is NOT merged into ${config.defaultMergeTarget}.`,
-      { borderColor: 'red', borderStyle: 'round', padding: 1 },
-    ));
+    if (branch.remoteExists) {
+      console.log('\n' + boxen(
+        chalk.red.bold('⚠ DANGER') + `\n\n  "${branch.name}" is NOT merged into ${config.defaultMergeTarget}.`,
+        { borderColor: 'red', borderStyle: 'round', padding: 1 },
+      ));
 
-    const proceed = await confirm({
-      message: 'Force-delete this branch?',
-      default: false,
-      theme: confirmTheme,
-    });
+      const proceed = await confirm({
+        message: 'Force-delete this branch?',
+        default: false,
+        theme: confirmTheme,
+      });
 
-    if (!proceed) {
-      console.log(chalk.yellow('Cancelled.'));
-      return;
+      if (!proceed) {
+        console.log(chalk.yellow('Cancelled.'));
+        return;
+      }
+    } else {
+      console.log(`\n  ${chalk.dim('ℹ')} "${branch.name}" has no remote counterpart and is NOT merged into ${config.defaultMergeTarget}.`);
+
+      const proceed = await confirm({
+        message: 'Delete this local-only branch?',
+        default: false,
+        theme: confirmTheme,
+      });
+
+      if (!proceed) {
+        console.log(chalk.yellow('Cancelled.'));
+        return;
+      }
     }
   } else {
     const proceed = await confirm({
@@ -804,7 +835,7 @@ async function ciMode(cwd, config, dryRun, force, jsonMode) {
   const deletable = branches.filter(b => {
     if (b.protected || b.isCurrent || b.isWorktreeBranch) return false;
     if (b.prInfo) return false;
-    if (!b.merged && !force) return false;
+    if (!b.merged && !force && b.remoteExists) return false;
     return true;
   });
 
@@ -867,18 +898,12 @@ async function mainMenu(cwd, config, dryRun, compact) {
     dimBorder: true,
     textAlignment: 'center',
   });
-  console.log(header + '\n');
 
-  let firstRun = true;
+  console.log(header);
 
   while (true) {
-    if (!firstRun) {
-      console.log(chalk.dim('─'.repeat(40)) + '\n');
-    }
-    firstRun = false;
-
     const action = await select({
-      message: 'What do you want to do?',
+      message: 'Choose an action:',
       choices: [
         new Separator('─ Actions ─'),
         { name: 'Clean Branches', value: 'clean-branches', description: 'Select & delete branches interactively' },
@@ -957,7 +982,7 @@ async function main() {
       const deletable = branches.filter(b => {
         if (b.protected || b.isCurrent || b.isWorktreeBranch) return false;
         if (b.prInfo) return false;
-        if (!b.merged && !force) return false;
+        if (!b.merged && !force && b.remoteExists) return false;
         return true;
       });
       const results = await deleteBranches(deletable, cwd, force, dryRun, config);
